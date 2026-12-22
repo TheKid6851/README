@@ -1,0 +1,200 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>html,body{margin:0;background:#222} canvas{display:block;height:100vh;width:auto}</style>
+<canvas id="film" width="1080" height="1920"></canvas>
+<script type="importmap">{"imports":{"three":"./vendor/three.module.js"}}</script>
+<script type="module">
+// The person, as a still. ?pose=idle|land  &orbit=degrees. Vertical, for Shorts. Units: the rope's top is y = 0, he is about 1050 tall.
+import * as THREE from 'three';
+const V = (x, y, z) => new THREE.Vector3(x, y, z), C = h => new THREE.Color(h), Q = new URLSearchParams(location.search);
+const ORBIT = +(Q.get('orbit') || 0) * Math.PI / 180;
+function rnd(i) {
+  let x = Math.imul(i + 1, 0x9E3779B1); x ^= x >>> 15; x = Math.imul(x, 0x85EBCA6B);
+  x ^= x >>> 13; return (x >>> 0) / 4294967296;
+}
+const cv = document.getElementById('film');
+const gl = new THREE.WebGLRenderer({ canvas: cv, antialias: true, preserveDrawingBuffer: true });
+gl.setSize(1080, 1920, false); gl.shadowMap.enabled = true; gl.shadowMap.type = THREE.PCFShadowMap; gl.autoClear = false;
+const scene = new THREE.Scene(), BG = '#0F6E66'; scene.fog = new THREE.Fog(BG, 3200, 14000);
+const lens = new THREE.PerspectiveCamera(35, 1080 / 1920, 50, 30000);
+
+// ---- lamps: key 45/45 warm, fill 1/6 and cooler, rim behind him --------------------------------
+const KEY = V(-.5, Math.SQRT1_2, .5), P = 3.6;
+const key = new THREE.DirectionalLight(new THREE.Color(1, .93, .84), P), fill = new THREE.DirectionalLight(new THREE.Color(.8, .98, 1.12), P / 6);
+key.castShadow = true; key.shadow.mapSize.set(2048, 2048); key.shadow.bias = -.0005; key.shadow.normalBias = 4; key.shadow.radius = 3;
+Object.assign(key.shadow.camera, { left: -900, right: 900, top: 900, bottom: -900, near: 100, far: 6000 });
+fill.position.set(.75, .1, .65);
+const rim = new THREE.SpotLight(new THREE.Color(1, .95, .86), 9, 2600, .7, .6, 0); rim.position.set(900, 500, -1000);
+scene.add(key, key.target, fill, rim, rim.target, new THREE.HemisphereLight('#8fc4bc', '#123f3a', .5));
+
+// ---- fur: many thin shells, each keeps only the hairs that are long enough -------------------
+const SHELLS = 40;
+function furry(hex, len, density, mask) {
+  const m = new THREE.MeshStandardMaterial({ color: hex, roughness: .95, metalness: 0 });
+  m.uniforms_ = { len: { value: len }, density: { value: density } };
+  m.customProgramCacheKey = () => mask;                       // hair and beard are different programs
+  m.onBeforeCompile = s => {
+    Object.assign(s.uniforms, m.uniforms_);
+    s.vertexShader = s.vertexShader.replace('#include <common>', `#include <common>
+      uniform float len; varying float vH; varying vec3 vP;`)
+      .replace('#include <begin_vertex>', `vH = float(gl_InstanceID) / float(${SHELLS - 1}); vP = position;
+      vec3 comb = normalize(normal * 1.0 + vec3(.0, -.55, .0) * vH);
+      vec3 transformed = position + comb * len * vH;`);
+    s.fragmentShader = s.fragmentShader.replace('#include <common>', `#include <common>
+      uniform float density; varying float vH; varying vec3 vP;
+      float h21(vec2 p){ vec3 q = fract(vec3(p.xyx) * .1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }`)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+      vec3 d = normalize(vP), A = abs(d); vec2 uv; float side;
+      if (A.z >= A.x && A.z >= A.y) { uv = d.xy / A.z; side = d.z > 0. ? 1. : 2.; }
+      else if (A.x >= A.y) { uv = d.zy / A.x; side = d.x > 0. ? 3. : 4.; }
+      else { uv = d.xz / A.y; side = d.y > 0. ? 5. : 6.; }
+      vec2 cell = floor(uv * density), f = fract(uv * density) - .5; float id = side * 977.;
+      vec2 j = vec2(h21(cell + id), h21(cell + id + 51.)) - .5;
+      float clump = .5 + .5 * h21(floor(uv * density / 7.) + id);
+      float tall = (.45 + .55 * h21(cell + id + 113.)) * mix(.8, 1., clump);
+      float keep = ${mask};
+      if (keep < .02) discard;
+      tall *= keep;
+      if (vH > .001 && (vH > tall || length(f - j * .45) > .5 * (1. - vH / tall) + .06)) discard;
+      diffuseColor.rgb *= mix(.42, 1.12, smoothstep(0., .8, vH)) * (.88 + .24 * h21(cell + id + 7.));`);
+  };
+  return m;
+}
+const ball = new THREE.SphereGeometry(1, 128, 96);
+function furBall(hex, len, density, mask) {
+  const g = new THREE.Group(), mat = furry(hex, len, density, mask), fur = new THREE.InstancedMesh(ball, mat, SHELLS), I = new THREE.Matrix4();
+  for (let i = 0; i < SHELLS; i++) fur.setMatrixAt(i, I);
+  fur.frustumCulled = false; fur.receiveShadow = false;
+  g.add(fur); return g;
+}
+
+// ---- the person --------------------------------------------------------------------------
+const POSE = {
+  idle: { drop: 0, hip: 300, torso: [185, 215, 150], chest: 450, head: 800, squash: 1, tilt: -.07, turn: .12, look: [.25, -.05],
+          lid: .34, brows: [[.46, .12], [.53, -.22]], mouth: 'smirk',
+          armL: [[-165, 560, 10], [-275, 420, 30], [-215, 285, 95]], armR: [[165, 560, 10], [290, 490, 60], [315, 680, 110]],
+          foot: 105, knee: [115, 175, 25] },
+  land: { drop: 62, hip: 175, torso: [215, 175, 170], chest: 300, head: 600, squash: .88, tilt: .06, turn: -.05, look: [0, -.55],
+          lid: .12, brows: [[.56, .3], [.56, -.3]], mouth: 'scream',
+          armL: [[-190, 395, 10], [-300, 470, 50], [-335, 680, 80]], armR: [[190, 395, 10], [300, 460, 50], [345, 660, 80]],
+          foot: 150, knee: [235, 170, 90] },
+}[Q.get('pose') || 'idle'];
+const mat = (color, o = {}) => new THREE.MeshPhysicalMaterial({ color, roughness: .62, ...o });
+const SKIN = mat('#E9B08C', { roughness: .5, sheen: .4, sheenColor: C('#ff9d7a'), sheenRoughness: .5 }), BLUSH = mat('#E08E70', { roughness: .45 });
+const CLOTH = mat('#EADFC8', { roughness: .95, sheen: .6, sheenColor: C('#fff4df') }), RIB = mat('#D8CBB0', { roughness: 1 });
+const DENIM = mat('#3D4F66', { roughness: .95 }), ORANGE = mat('#D97757', { roughness: .55 }), SOLE = mat('#F4E6CC', { roughness: .7 });
+const WHITE = mat('#F7F3EA', { roughness: .18, clearcoat: 1 }), PUPIL = mat('#1d0e0a', { roughness: .1, clearcoat: 1 }), INSIDE = mat('#4a1518', { roughness: .8 });
+const open = POSE.mouth === 'scream';
+const him = new THREE.Group(); him.position.y = -POSE.drop; scene.add(him);
+const mesh = (parent, geo, m, pos = [0, 0, 0], scale = [1, 1, 1], rot = [0, 0, 0]) => {
+  const o = new THREE.Mesh(geo, m); o.position.set(...pos); o.scale.set(...scale); o.rotation.set(...rot); o.castShadow = o.receiveShadow = true; parent.add(o); return o; };
+const egg = (p, m, pos, scale, rot) => mesh(p, ball, m, pos, scale, rot);
+const tube = (p, m, pts, r) => { const c = new THREE.CatmullRomCurve3(pts.map(q => V(...q)), false, 'centripetal');
+  const o = mesh(p, new THREE.TubeGeometry(c, 48, r, 20), m); for (const q of [pts[0], pts.at(-1)]) egg(p, m, q, [r, r, r]); return o; };
+
+// legs, shoes
+for (const s of [-1, 1]) {
+  tube(him, DENIM, [[s * 72, POSE.hip, 0], [s * POSE.knee[0], POSE.knee[1], POSE.knee[2]], [s * POSE.foot, 85, 5]], 60);
+  const f = new THREE.Group(); f.position.set(s * POSE.foot, 0, 30); f.rotation.y = s * .35; him.add(f);
+  egg(f, ORANGE, [0, 50, 0], [66, 50, 108]); egg(f, SOLE, [0, 17, 4], [72, 19, 116]); egg(f, SOLE, [0, 44, 74], [46, 28, 42]);
+  for (const z of [10, 32]) tube(f, SOLE, [[-30, 92 - z * .35, z], [0, 101 - z * .42, z + 4], [30, 92 - z * .35, z]], 5);
+}
+// hoodie
+egg(him, DENIM, [0, POSE.hip + 5, 0], [135, 75, 115]);
+const [tx, ty, tz] = POSE.torso;
+egg(him, CLOTH, [0, POSE.chest, 0], POSE.torso);
+mesh(him, new THREE.TorusGeometry(tx * .74, 24, 16, 60), RIB, [0, POSE.chest - ty * .68, 0], [1, tz / tx, 1], [Math.PI / 2, 0, 0]);
+mesh(him, new THREE.TorusGeometry(108, 46, 20, 60), CLOTH, [0, POSE.chest + ty * .8, -12], [1, 1, .9], [Math.PI / 2 - .22, 0, 0]);   // hood
+for (const s of [-1, 1]) tube(him, SOLE, [[s * 42, POSE.chest + ty * .66, tz * .92], [s * 46, POSE.chest + ty * .4, tz * 1.02], [s * 40, POSE.chest + ty * .14, tz * 1.06]], 6);
+// arms and hands
+for (const pts of [POSE.armL, POSE.armR]) {
+  tube(him, CLOTH, pts, 50);
+  const [, e, w] = pts.map(q => V(...q)), dir = w.clone().sub(e).normalize(), side = Math.sign(w.x), h = new THREE.Group();
+  h.position.copy(w).addScaledVector(dir, 34); h.quaternion.setFromUnitVectors(V(0, 1, 0), dir); him.add(h);
+  if (!open && side < 0) h.rotateY(1.25);
+  mesh(h, new THREE.TorusGeometry(42, 15, 14, 36), RIB, [0, -10, 0], [1, 1, 1], [Math.PI / 2, 0, 0]);
+  egg(h, SKIN, [0, 38, 0], [44, 46, 28]);
+  for (let i = 0; i < 4; i++) { const a = (i - 1.5) * .26; tube(h, SKIN, [[Math.sin(a) * 40, 62, 0], [Math.sin(a) * 78, 62 + Math.cos(a) * 48, 6]], 13.5); }
+  tube(h, SKIN, [[-side * 30, 28, 4], [-side * 66, 58, 14]], 14.5);
+}
+// head: everything in units of the skull's radius
+const head = new THREE.Group(); head.position.y = POSE.head; head.scale.set(212 / Math.sqrt(POSE.squash), 212 * POSE.squash, 212 / Math.sqrt(POSE.squash));
+head.rotation.set(.02, POSE.turn, POSE.tilt); him.add(head);
+egg(him, SKIN, [0, POSE.head - 215 * POSE.squash, -5], [78, 90, 75]);
+egg(head, SKIN, [0, 0, 0], [1, 1.05, .98]); egg(head, SKIN, [0, -.35, .08], [.86, .68, .84]);
+const hair = furBall('#D97757', .2, 34, 'smoothstep(0., .22, d.y - mix(-.45, .6, smoothstep(-.25, .5, d.z)) + .1 * sin(d.x * 9.))'); hair.scale.set(1.01, 1.06, .99); head.add(hair);
+const beard = furBall('#D97757', .13, 34, `smoothstep(0., .2, mix(.0, .8, smoothstep(.5, .92, abs(d.x))) - d.y) * smoothstep(-.35, .0, d.z) * smoothstep(1., 1.35, length(vec2(d.x / .42, (d.y + ${open ? '.2) / .42' : '.02) / .26'})))`);
+beard.position.set(0, -.35, .08); beard.scale.set(.87, .69, .85); head.add(beard);
+egg(head, BLUSH, [0, -.1, 1.03], [.17, .15, .16]);
+for (const s of [-1, 1]) {
+  egg(head, SKIN, [s * 1.01, -.02, -.02], [.12, .23, .17]); egg(head, BLUSH, [s * 1.07, -.02, .05], [.06, .14, .1]);
+  const eye = new THREE.Group(); eye.position.set(s * .34, .15, .77); eye.rotation.y = s * .12; head.add(eye);
+  egg(eye, WHITE, [0, 0, 0], [.27, .29, .25]);
+  const look = V(POSE.look[0], POSE.look[1], 1).normalize(), at = k => [look.x * .27 * k, look.y * .29 * k, look.z * .25 * k];
+  const r = open ? .085 : .125; egg(eye, PUPIL, at(.93), [r, r * 1.1, .05]).lookAt(eye.localToWorld(look.clone().multiplyScalar(9)));
+  mesh(eye, ball, new THREE.MeshBasicMaterial({ color: '#fff8ea', fog: false }), [at(1)[0] - .04, at(1)[1] + .045, at(1)[2] + .035], [.028, .03, .015]);
+  mesh(eye, new THREE.SphereGeometry(1, 48, 32, 0, 7, 0, Math.PI * POSE.lid), SKIN, [0, 0, 0], [.285, .305, .268], [.12, 0, 0]);
+  const [by, ba] = POSE.brows[(s + 1) / 2];
+  tube(head, ORANGE, [[-.19, -.05], [-.1, 0], [0, .025], [.1, .005], [.19, -.03]].map(([x, y]) => {        // laid on the skull, so they hold from the side
+    const X = s * .35 + x * Math.cos(ba) - y * Math.sin(ba), Y = by + x * Math.sin(ba) + y * Math.cos(ba);
+    return [X, Y, .98 * Math.sqrt(1 - X * X - (Y / 1.05) ** 2) + .04]; }), .05);
+}
+if (open) {
+  egg(head, SKIN, [0, -.52, .84], [.29, .33, .1], [.22, 0, 0]); egg(head, INSIDE, [0, -.52, .88], [.24, .28, .1], [.22, 0, 0]);
+  egg(head, WHITE, [0, -.33, .965], [.16, .05, .03]); egg(head, BLUSH, [0, -.68, .915], [.14, .08, .05]);
+} else tube(head, INSIDE, [[-.2, -.4, .925], [-.02, -.45, .945], [.16, -.4, .93], [.26, -.31, .9]], .022);
+
+// ---- the rope under his feet ---------------------------------------------------------------
+for (const k of [0, 1, 2]) {
+  const pts = [];
+  for (let x = -1500; x <= 1500; x += 12) { const a = x / 62 + k * Math.PI * 2 / 3;
+    pts.push(V(x, -22 - POSE.drop * Math.exp(-((x / 360) ** 2)) + Math.sin(a) * 9, 30 + Math.cos(a) * 9)); }
+  mesh(scene, new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 500, 11.5, 12), mat('#2F9186', { roughness: .8 }));
+}
+const near = scene.children.filter(o => !o.isLight && o !== scene);   // everything so far is him and the rope
+
+// ---- the place: leafy bushes on the ground, three depths, same spots as the 2D film ------------
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(60000, 40000), new THREE.MeshLambertMaterial({ color: '#083F3A' }));
+ground.rotation.x = -Math.PI / 2; ground.position.set(0, -1300, -9000); scene.add(ground);
+const spot = document.createElement('canvas'); spot.width = spot.height = 128;
+{ const g = spot.getContext('2d'), d = g.createRadialGradient(64, 64, 10, 64, 64, 64);
+  d.addColorStop(0, 'rgba(3,28,27,.85)'); d.addColorStop(1, 'rgba(3,28,27,0)'); g.fillStyle = d; g.fillRect(0, 0, 128, 128); }
+const spotMap = new THREE.CanvasTexture(spot), leaf = new THREE.IcosahedronGeometry(1, 1);
+let seed = 0;
+for (const [z, hex, items] of [
+  [7500, '#0D5F58', [[-2300, 950], [-900, 620], [350, 1150], [1900, 760], [3200, 1050], [4500, 700]]],
+  [3600, '#0A4E48', [[-1150, 560], [-150, 330], [980, 420], [2150, 620], [2950, 380]]],
+  [1700, '#083F3A', [[-420, 400], [60, 210], [1720, 260], [2230, 440]]]]) for (const [x, r] of items) {
+  const n = 420, m = new THREE.InstancedMesh(leaf, new THREE.MeshLambertMaterial({ color: hex }), n), o = new THREE.Object3D();
+  for (let i = 0; i < n; i++) {                               // tufts spread evenly over a ball
+    const y = 1 - 2 * (i + .5) / n, q = Math.sqrt(1 - y * y), a = i * 2.39996, s = r * (.1 + .09 * rnd(seed++)), d = r * (.88 + .1 * rnd(seed++));
+    o.position.set(x - 960 + Math.cos(a) * q * d, -1300 + r * .7 + y * d * .84, -z + Math.sin(a) * q * d); o.scale.setScalar(s);
+    o.rotation.set(rnd(seed++) * 6, rnd(seed++) * 6, 0); o.updateMatrix(); m.setMatrixAt(i, o.matrix);
+  }
+  m.frustumCulled = false; scene.add(m);
+  const s = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: spotMap, transparent: true, depthWrite: false }));
+  s.rotation.x = -Math.PI / 2; s.position.set(x - 960 + r * .25, -1296, -z); s.scale.setScalar(r * 3); scene.add(s);
+}
+
+
+for (const o of near) o.traverse(q => q.layers.set(1));
+for (const l of scene.children) if (l.isLight) l.layers.enable(1);
+key.shadow.camera.layers.enable(1);
+const D = 2700, AIM = V(0, 500 - POSE.drop, 0);
+key.target.position.copy(AIM); rim.target.position.copy(AIM);
+window.renderAt = function (t, k = 0, n = 1) {                    // a still: k moves only the iris and the lamp
+  const rr = n > 1 ? Math.sqrt((k + .5) / n) : 0, ix = rr * Math.cos(k * 2.39996), iy = rr * Math.sin(k * 2.39996);
+  key.position.copy(AIM).addScaledVector(KEY, 3000).add(V(ix * 170, iy * 120, ix * 170));
+  const e = lens.projectionMatrix.elements; lens.updateProjectionMatrix(); const keep = [e[8], e[9]];
+  gl.clear();
+  for (const [layer, iris] of [[0, 45], [1, 3]]) {
+    e[8] = keep[0] - ix * iris / D * e[0] + (n > 1 ? ((k * .754877) % 1 - .5) / 540 : 0);
+    e[9] = keep[1] - iy * iris / D * e[5] + (n > 1 ? ((k * .569840) % 1 - .5) / 960 : 0);
+    lens.projectionMatrixInverse.copy(lens.projectionMatrix).invert();
+    lens.position.set(ix * iris, iy * iris, D).applyAxisAngle(V(0, 1, 0), ORBIT).add(AIM); lens.rotation.y = ORBIT;
+    lens.layers.set(layer); scene.background = layer ? null : C(BG);
+    gl.clearDepth(); gl.render(scene, lens);
+  }
+};
+renderAt(0); window.READY = true;
+</script>
