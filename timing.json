@@ -1,0 +1,11 @@
+{
+  "fps": 60, "bpm": 120, "duration": 4.0,
+  "events": [
+    {"t": 0.0, "kind": "pad",    "note": [53, 57, 60], "len": 2.0, "gain": 0.4},
+    {"t": 0.0, "kind": "impact", "note": 41, "pan": -0.5, "gain": 0.8, "name": "bounce"},
+    {"t": 1.0, "kind": "impact", "note": 41, "pan": 0.5,  "gain": 0.8, "name": "bounce"},
+    {"t": 2.0, "kind": "pad",    "note": [48, 52, 55], "len": 2.0, "gain": 0.4},
+    {"t": 2.0, "kind": "impact", "note": 41, "pan": -0.5, "gain": 0.8, "name": "bounce"},
+    {"t": 3.0, "kind": "impact", "note": 41, "pan": 0.5,  "gain": 0.8, "name": "bounce"}
+  ]
+}

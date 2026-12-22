@@ -1,0 +1,149 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>html,body{margin:0;background:#222} canvas{display:block;width:100vw;height:auto}</style>
+<canvas id="film" width="1920" height="1080"></canvas>
+<script>
+// THE CONTRACT with render.py
+//   1. everything is drawn on <canvas id="film">
+//   2. window.renderAt(t) draws the picture for second t. Same t, same picture, in any order.
+//   3. window.READY becomes true when data and fonts are loaded.
+// So: no Math.random, no Date, no requestAnimationFrame state, no CSS animation.
+const cv = document.getElementById('film'), g = cv.getContext('2d');
+let T = null;                                   // timing.json, the master clock
+
+// ---- helpers -------------------------------------------------------------------------
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const mix = (a, b, k) => a + (b - a) * k;
+const prog = (t, a, b) => clamp((t - a) / (b - a));          // 0..1 between two times
+const easeIn = x => x * x * x;
+const easeOut = x => 1 - (1 - x) ** 3;
+const easeInOut = x => x < .5 ? 4 * x ** 3 : 1 - (2 - 2 * x) ** 3 / 2;
+// Spring from 0 to 1. s = seconds since the start, hz = speed, z = damping: lower = more bounce.
+function spring(s, hz = 2.5, z = .5) {
+  if (s <= 0) return 0;
+  const w = 2 * Math.PI * hz;
+  if (z >= 1) return 1 - Math.exp(-w * s) * (1 + w * s);      // no bounce
+  const d = w * Math.sqrt(1 - z * z);
+  return 1 - Math.exp(-z * w * s) * (Math.cos(d * s) + z * w / d * Math.sin(d * s));
+}
+// Ring after a hit: starts at 0, swings, dies. Add it to a position or a scale.
+const ring = (s, hz = 5, k = 9) => s <= 0 ? 0 : Math.exp(-k * s) * Math.sin(2 * Math.PI * hz * s);
+// Seeded random: rnd(7) is always the same number.
+function rnd(i) {
+  let x = Math.imul(i + 1, 0x9E3779B1); x ^= x >>> 15; x = Math.imul(x, 0x85EBCA6B);
+  x ^= x >>> 13; return (x >>> 0) / 4294967296;
+}
+// Event times come from timing.json, never typed here.
+const times = name => T.events.filter(e => e.name === name).map(e => e.t);
+// Seconds since the last event of this name. The film is a loop, so it wraps around.
+const since = (name, t) => Math.min(...times(name).map(e => (t - e + 2 * T.duration) % T.duration));
+
+// ---- the film ------------------------------------------------------------------------
+const BG = '#0F6E66', HERO = '#D97757', LIT = '#F0A585', SHADE = '#A84E35', DARK = '#2B1712', CREAM = '#F4E6CC';
+const W = 1920, H = 1080;
+const R = 264;                 // body radius at rest: 487 px wide even at full stretch (25% = 480)
+const FLOOR = 912, ROPE = 40;  // top edge of the string at rest, and its thickness
+const JUMP = 330, SPAN = 880;  // height of the parabola, pan -0.5..0.5 -> left..right
+const HZ = 4, DAMP = 5;        // the string's ring
+const DIP_W = 330;             // half-width of the dip
+const HOLD = 1 / (2 * HZ);     // he rides the string for the first half swing, down and back up
+const STRETCH = 1.16, SQUASH = .6, LEAN = .2;
+
+const spotX = e => W / 2 + e.pan * SPAN;
+const wrap = s => ((s % T.duration) + T.duration) % T.duration;
+
+// Every landing, with the air time that follows it. The dip is as deep as the speed demands,
+// so he meets and leaves the string without a jump in velocity.
+function landings() {
+  const h = T.events.filter(e => e.name === 'bounce').sort((a, b) => a.t - b.t);
+  return h.map((e, i) => {
+    const next = h[(i + 1) % h.length], gap = wrap(next.t - e.t) || T.duration, air = gap - HOLD;
+    return { t: e.t, x: spotX(e), next: spotX(next), air, dip: 4 * JUMP / air / (2 * Math.PI * HZ) };
+  });
+}
+// How far the string hangs below rest at X. Every landing still rings, so nothing ever pops.
+function sag(X, t, hits) {
+  let y = 0;
+  for (const h of hits) {
+    const s = wrap(t - h.t), swing = Math.sin(2 * Math.PI * HZ * s) * Math.exp(-DAMP * Math.max(0, s - HOLD));
+    y += h.dip * swing * Math.exp(-(((X - h.x) / DIP_W) ** 2));
+  }
+  return y;
+}
+// The whole pose for second t.
+function pose(t, hits) {
+  const h = hits.reduce((a, b) => wrap(t - b.t) < wrap(t - a.t) ? b : a);
+  const s = wrap(t - h.t), dir = Math.sign(h.next - h.x);
+  const q = clamp(s / HOLD), p = clamp((s - HOLD) / h.air);       // on the string, then in the air
+  const press = s < HOLD ? Math.min(1, 1.03 * Math.sin(Math.PI * q) ** 2) : 0;   // 1.03: a real frame reaches full squash
+  const v = Math.abs(1 - 2 * p);
+  const st = mix(1 + (STRETCH - 1) * v * v, SQUASH, press);       // height; width keeps the volume
+  const x = mix(h.x, h.next, p), rise = 4 * p * (1 - p);
+  const foot = s < HOLD ? FLOOR + sag(h.x, t, hits) : FLOOR - JUMP * rise;
+  const a = R / Math.sqrt(st), b = R * st;
+  const lean = dir * LEAN * (1 - 2 * p) * (1 - press);
+  const cy = foot - Math.hypot(a * Math.sin(lean), b * Math.cos(lean));   // lowest point = foot
+  // he looks at the next landing spot; the gaze swings over while he is on the string
+  const tx = mix(h.x, h.next, easeInOut(q)), dx = tx - x, dy = FLOOR - cy, d = Math.hypot(dx, dy);
+  return { x, cy, a, b, st, press, lean, rise, look: [dx / d, dy / d] };
+}
+
+function drawString(t, hits, c) {
+  const path = off => {
+    g.beginPath();
+    for (let X = -40; X <= W + 40; X += 8) g.lineTo(X, FLOOR + ROPE / 2 + off + sag(X, t, hits));
+  };
+  g.lineCap = 'butt'; g.lineJoin = 'round';
+  g.strokeStyle = CREAM; g.lineWidth = ROPE; path(0); g.stroke();
+  g.strokeStyle = 'rgba(43,23,18,.16)'; g.lineWidth = ROPE * .3; path(ROPE * .35); g.stroke();
+  // contact shadow: wide and dark on contact, small and faint at the top, pushed right by the light
+  const r = mix(c.a * .95, c.a * .42, c.rise), sx = c.x + 70 * c.rise, k = mix(.62, .2, c.rise);
+  const s = g.createLinearGradient(sx - r, 0, sx + r, 0);
+  for (const [o, m] of [[0, 0], [.25, .6], [.5, 1], [.75, .6], [1, 0]]) s.addColorStop(o, `rgba(43,23,18,${k * m})`);
+  g.strokeStyle = s; g.lineWidth = ROPE; path(0); g.stroke();
+}
+
+function drawHero(c) {
+  g.save(); g.translate(c.x, c.cy); g.rotate(c.lean); g.scale(c.a / R, c.b / R);
+  // the light stays upper left in the frame, however he leans
+  const lx = -.42 * R, ly = -.5 * R, cs = Math.cos(c.lean), sn = Math.sin(c.lean);
+  const gx = lx * cs + ly * sn, gy = ly * cs - lx * sn;
+  const skin = g.createRadialGradient(gx, gy, R * .05, gx * .5, gy * .5, R * 1.35);
+  skin.addColorStop(0, LIT); skin.addColorStop(.42, HERO); skin.addColorStop(.62, HERO); skin.addColorStop(1, SHADE);
+  // the body is soft, eyes and ears are not: they keep most of their shape when he is flat
+  const firm = (x, y, draw) => {
+    g.save(); g.translate(x, y);
+    g.scale(mix(1, R / c.a, .8 * c.press), mix(1, R / c.b, .8 * c.press)); draw(); g.restore();
+  };
+  for (const k of [-1, 1]) {                                       // two stubby ears
+    g.fillStyle = skin; g.beginPath();
+    firm(k * R * .6, -R * .78, () => g.ellipse(0, 0, R * .17, R * .24, k * .5, 0, 7)); g.fill();
+  }
+  g.fillStyle = skin; g.beginPath(); g.arc(0, 0, R, 0, 7); g.fill();
+  // the face slides over the round body towards the gaze
+  const fx = c.look[0] * R * .34, fy = -R * .2 + c.look[1] * R * .3;
+  for (const k of [-1, 1]) {
+    const ex = fx + k * R * .3, turn = Math.sqrt(1 - (ex / R) ** 2);
+    firm(ex, fy, () => {
+      g.fillStyle = DARK; g.beginPath(); g.ellipse(0, 0, R * .115 * turn, R * .165, 0, 0, 7); g.fill();
+      g.fillStyle = LIT; g.beginPath(); g.arc(-R * .035, -R * .065, R * .034, 0, 7); g.fill();
+    });
+  }
+  g.restore();
+}
+
+window.renderAt = function (t) {
+  t = wrap(t);
+  const hits = landings(), c = pose(t, hits);
+  g.fillStyle = BG; g.fillRect(0, 0, W, H);
+  drawString(t, hits, c);
+  drawHero(c);
+};
+
+// ---- boot: render.py drives time; opened by hand in a browser, it plays ------------------
+fetch('timing.json').then(r => r.json()).then(async j => {
+  T = j; await document.fonts.ready; renderAt(0); window.READY = true;
+  if (!location.search.includes('render'))
+    (function loop(ms) { renderAt((ms / 1000) % T.duration); requestAnimationFrame(loop); })(0);
+});
+</script>
