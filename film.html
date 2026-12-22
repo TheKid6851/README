@@ -2,7 +2,9 @@
 <meta charset="utf-8">
 <style>html,body{margin:0;background:#222} canvas{display:block;width:100vw;height:auto}</style>
 <canvas id="film" width="1920" height="1080"></canvas>
-<script>
+<script type="module">
+import { cameraAt, scaleAt, enter } from './src/camera.js';
+import { litBall, paintBall, drawPlace, drawString } from './src/light.js';
 // THE CONTRACT with render.py
 //   1. everything is drawn on <canvas id="film">
 //   2. window.renderAt(t) draws the picture for second t. Same t, same picture, in any order.
@@ -39,8 +41,8 @@ const times = name => T.events.filter(e => e.name === name).map(e => e.t);
 const since = (name, t) => Math.min(...times(name).map(e => (t - e + 2 * T.duration) % T.duration));
 
 // ---- the film ------------------------------------------------------------------------
-const BG = '#0F6E66', HERO = '#D97757', LIT = '#F0A585', SHADE = '#A84E35', DARK = '#2B1712', CREAM = '#F4E6CC';
-const W = 1920, H = 1080;
+const HERO = '#D97757', DARK = '#2B1712', CREAM = '#F4E6CC';      // orange and cream live on the hero only
+const W = 1920, SKIN = litBall(HERO, 640, 1);
 const R = 264;                 // body radius at rest: 487 px wide even at full stretch (25% = 480)
 const FLOOR = 912, ROPE = 40;  // top edge of the string at rest, and its thickness
 const JUMP = 330, SPAN = 880;  // height of the parabola, pan -0.5..0.5 -> left..right
@@ -85,64 +87,62 @@ function pose(t, hits) {
   const cy = foot - Math.hypot(a * Math.sin(lean), b * Math.cos(lean));   // lowest point = foot
   // he looks at the next landing spot; the gaze swings over while he is on the string
   const tx = mix(h.x, h.next, easeInOut(q)), dx = tx - x, dy = FLOOR - cy, d = Math.hypot(dx, dy);
-  return { x, cy, a, b, st, press, lean, rise, look: [dx / d, dy / d] };
-}
-
-function drawString(t, hits, c) {
-  const path = off => {
-    g.beginPath();
-    for (let X = -40; X <= W + 40; X += 8) g.lineTo(X, FLOOR + ROPE / 2 + off + sag(X, t, hits));
-  };
-  g.lineCap = 'butt'; g.lineJoin = 'round';
-  g.strokeStyle = CREAM; g.lineWidth = ROPE; path(0); g.stroke();
-  g.strokeStyle = 'rgba(43,23,18,.16)'; g.lineWidth = ROPE * .3; path(ROPE * .35); g.stroke();
-  // contact shadow: wide and dark on contact, small and faint at the top, pushed right by the light
-  const r = mix(c.a * .95, c.a * .42, c.rise), sx = c.x + 70 * c.rise, k = mix(.62, .2, c.rise);
-  const s = g.createLinearGradient(sx - r, 0, sx + r, 0);
-  for (const [o, m] of [[0, 0], [.25, .6], [.5, 1], [.75, .6], [1, 0]]) s.addColorStop(o, `rgba(43,23,18,${k * m})`);
-  g.strokeStyle = s; g.lineWidth = ROPE; path(0); g.stroke();
+  const look = [dx / d, dy / d];
+  // the face slides over the round body towards the gaze; near = how far the eye sits in front of his centre
+  const fx = look[0] * R * .34, fy = -R * .2 + look[1] * R * .3;
+  const eyes = [-1, 1].map(k => {
+    const ex = fx + k * R * .3; return { ex, fy, near: a * Math.sqrt(1 - (ex / R) ** 2 - (fy / R) ** 2) };
+  });
+  return { x, cy, a, b, st, press, lean, rise, look, eyes, height: Math.max(0, FLOOR - foot),
+           width: 2 * Math.hypot(a * Math.cos(lean), b * Math.sin(lean)) };
 }
 
 function drawHero(c) {
-  g.save(); g.translate(c.x, c.cy); g.rotate(c.lean); g.scale(c.a / R, c.b / R);
-  // the light stays upper left in the frame, however he leans
-  const lx = -.42 * R, ly = -.5 * R, cs = Math.cos(c.lean), sn = Math.sin(c.lean);
-  const gx = lx * cs + ly * sn, gy = ly * cs - lx * sn;
-  const skin = g.createRadialGradient(gx, gy, R * .05, gx * .5, gy * .5, R * 1.35);
-  skin.addColorStop(0, LIT); skin.addColorStop(.42, HERO); skin.addColorStop(.62, HERO); skin.addColorStop(1, SHADE);
+  const cs = Math.cos(c.lean), sn = Math.sin(c.lean), sx = c.a / R, sy = c.b / R;
+  const at = (x, y) => [c.x + x * sx * cs - y * sy * sn, c.cy + x * sx * sn + y * sy * cs];   // body -> world
   // the body is soft, eyes and ears are not: they keep most of their shape when he is flat
-  const firm = (x, y, draw) => {
-    g.save(); g.translate(x, y);
-    g.scale(mix(1, R / c.a, .8 * c.press), mix(1, R / c.b, .8 * c.press)); draw(); g.restore();
-  };
-  for (const k of [-1, 1]) {                                       // two stubby ears
-    g.fillStyle = skin; g.beginPath();
-    firm(k * R * .6, -R * .78, () => g.ellipse(0, 0, R * .17, R * .24, k * .5, 0, 7)); g.fill();
+  const fw = sx * mix(1, 1 / sx, .8 * c.press), fh = sy * mix(1, 1 / sy, .8 * c.press);
+  for (const k of [-1, 1])                                         // two stubby ears
+    paintBall(g, SKIN, ...at(k * R * .6, -R * .78), R * .17 * fw, R * .24 * fh, c.lean + k * .5);
+  paintBall(g, SKIN, c.x, c.cy, c.a, c.b, c.lean);
+  for (const { ex, fy } of c.eyes) {
+    const turn = Math.sqrt(1 - (ex / R) ** 2);
+    g.save(); g.translate(...at(ex, fy)); g.rotate(c.lean); g.scale(fw, fh);
+    g.fillStyle = DARK; g.beginPath(); g.ellipse(0, 0, R * .115 * turn, R * .165, 0, 0, 7); g.fill();
+    g.fillStyle = CREAM; g.beginPath(); g.arc(-R * .035, -R * .065, R * .034, 0, 7); g.fill();
+    g.restore();
   }
-  g.fillStyle = skin; g.beginPath(); g.arc(0, 0, R, 0, 7); g.fill();
-  // the face slides over the round body towards the gaze
-  const fx = c.look[0] * R * .34, fy = -R * .2 + c.look[1] * R * .3;
-  for (const k of [-1, 1]) {
-    const ex = fx + k * R * .3, turn = Math.sqrt(1 - (ex / R) ** 2);
-    firm(ex, fy, () => {
-      g.fillStyle = DARK; g.beginPath(); g.ellipse(0, 0, R * .115 * turn, R * .165, 0, 0, 7); g.fill();
-      g.fillStyle = LIT; g.beginPath(); g.arc(-R * .035, -R * .065, R * .034, 0, 7); g.fill();
-    });
-  }
-  g.restore();
 }
 
+const hero = t => pose(wrap(t), landings());
 window.renderAt = function (t) {
   t = wrap(t);
-  const hits = landings(), c = pose(t, hits);
-  g.fillStyle = BG; g.fillRect(0, 0, W, H);
-  drawString(t, hits, c);
+  const hits = landings(), c = pose(t, hits), cam = cameraAt(t, T, hero);
+  drawPlace(g, cam);
+  enter(g, cam);
+  drawString(g, X => sag(X, t, hits), FLOOR, ROPE, c);
   drawHero(c);
 };
+// One row per frame: shot, lens, his width in px, where he is, and the focus error on the near eye.
+window.report = () => Array.from({ length: Math.round(T.duration * T.fps) }, (_, f) => {
+  const t = f / T.fps, c = hero(t), cam = cameraAt(t, T, hero), s = scaleAt(cam, 0);
+  return { f, shot: cam.shot.name, lens: cam.shot.lens, width: c.width * s, camX: cam.x, camY: cam.y,
+           left: W / 2 + (c.x - c.width / 2 - cam.x) * s, right: W / 2 + (c.x + c.width / 2 - cam.x) * s,
+           top: 540 + (c.cy - c.b - cam.y) * s, eyeY: 540 + (c.cy + c.eyes[0].fy * c.b / R - cam.y) * s, st: c.st,
+           rope: 540 + (FLOOR + ROPE + sag(c.x, t, landings()) - cam.y) * s,
+           body: { cx: W / 2 + (c.x - cam.x) * s, cy: 540 + (c.cy - cam.y) * s, A: c.a * s, B: c.b * s, lean: c.lean },
+           focusMiss: Math.abs(cam.D - Math.max(...c.eyes.map(e => e.near)) - cam.focus) };
+});
+function printWidths() {
+  const by = {};
+  for (const r of report()) (by[`${r.lens} mm ${r.shot}`] ??= []).push(r.width);
+  for (const [k, w] of Object.entries(by))
+    console.log(`${k}: hero ${Math.round(Math.min(...w))}-${Math.round(Math.max(...w))} px wide, at least ${(Math.min(...w) / W * 100).toFixed(1)}% of the frame`);
+}
 
 // ---- boot: render.py drives time; opened by hand in a browser, it plays ------------------
 fetch('timing.json').then(r => r.json()).then(async j => {
-  T = j; await document.fonts.ready; renderAt(0); window.READY = true;
+  T = j; await document.fonts.ready; renderAt(0); printWidths(); window.READY = true;
   if (!location.search.includes('render'))
     (function loop(ms) { renderAt((ms / 1000) % T.duration); requestAnimationFrame(loop); })(0);
 });
