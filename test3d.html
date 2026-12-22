@@ -1,0 +1,166 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>html,body{margin:0;background:#222} canvas{display:block;width:100vw;height:auto}</style>
+<canvas id="film" width="1920" height="1080"></canvas>
+<script type="importmap">{"imports":{"three":"./vendor/three.module.js"}}</script>
+<script type="module">
+// 3D test: the same moment as film.html, built for real. Same contract with render.py.
+import * as THREE from 'three';
+import { useTiming, wrap, landings, sag, pose, R, FLOOR, ROPE } from './src/motion.js';
+import { cameraAt } from './src/camera.js';
+const V = (x, y, z) => new THREE.Vector3(x, y, z), C = h => new THREE.Color(h);
+const mix = (a, b, k) => a + (b - a) * k;
+const ORBIT = +(new URLSearchParams(location.search).get('orbit') || 0) * Math.PI / 180;   // look from the side
+function rnd(i) {
+  let x = Math.imul(i + 1, 0x9E3779B1); x ^= x >>> 15; x = Math.imul(x, 0x85EBCA6B);
+  x ^= x >>> 13; return (x >>> 0) / 4294967296;
+}
+const cv = document.getElementById('film');
+const gl = new THREE.WebGLRenderer({ canvas: cv, antialias: true, preserveDrawingBuffer: true });
+gl.setSize(1920, 1080, false); gl.shadowMap.enabled = true; gl.shadowMap.type = THREE.PCFShadowMap;
+const scene = new THREE.Scene(), BG = '#0F6E66';
+scene.background = C(BG); scene.fog = new THREE.Fog(BG, 2600, 13000);
+const lens = new THREE.PerspectiveCamera(30, 1920 / 1080, 50, 30000);
+
+// ---- lamps: key 45/45 warm, fill 1/6 and cooler, rim behind and low, small and bright --------
+const KEY = V(-.5, Math.SQRT1_2, .5), P = 4.3;
+const key = new THREE.DirectionalLight(new THREE.Color(1, .93, .84), P);
+key.castShadow = true; key.shadow.mapSize.set(2048, 2048); key.shadow.bias = -.0006; key.shadow.normalBias = 6; key.shadow.radius = 3;
+Object.assign(key.shadow.camera, { left: -900, right: 900, top: 900, bottom: -900, near: 100, far: 6000 });
+const fill = new THREE.DirectionalLight(new THREE.Color(.8, .98, 1.12), P / 6), rim = new THREE.SpotLight(new THREE.Color(1, .95, .86), 20, 2200, .5, .6, 0);
+scene.add(key, key.target, fill, rim, rim.target, new THREE.HemisphereLight('#7fb8b0', '#0a3a36', .35));
+
+// ---- fur: many thin shells, each keeps only the hairs that are long enough -------------------
+const SHELLS = 40;
+function furry(hex, len, density) {
+  const m = new THREE.MeshStandardMaterial({ color: hex, roughness: .95, metalness: 0 });
+  m.uniforms_ = { len: { value: len }, density: { value: density }, eyeA: { value: V(0, 0, 9) }, eyeB: { value: V(0, 0, 9) } };
+  m.onBeforeCompile = s => {
+    Object.assign(s.uniforms, m.uniforms_);
+    s.vertexShader = s.vertexShader.replace('#include <common>', `#include <common>
+      uniform float len; varying float vH; varying vec3 vP;`)
+      .replace('#include <begin_vertex>', `vH = float(gl_InstanceID) / float(${SHELLS - 1}); vP = position;
+      vec3 comb = normalize(normal * 1.0 + vec3(.0, -.55, .0) * vH);
+      vec3 transformed = position + comb * len * vH;`);
+    s.fragmentShader = s.fragmentShader.replace('#include <common>', `#include <common>
+      uniform float density; uniform vec3 eyeA, eyeB; varying float vH; varying vec3 vP;
+      float h21(vec2 p){ vec3 q = fract(vec3(p.xyx) * .1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }`)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+      vec3 d = normalize(vP), A = abs(d); vec2 uv; float side;
+      if (A.z >= A.x && A.z >= A.y) { uv = d.xy / A.z; side = d.z > 0. ? 1. : 2.; }
+      else if (A.x >= A.y) { uv = d.zy / A.x; side = d.x > 0. ? 3. : 4.; }
+      else { uv = d.xz / A.y; side = d.y > 0. ? 5. : 6.; }
+      vec2 cell = floor(uv * density), f = fract(uv * density) - .5; float id = side * 977.;
+      vec2 j = vec2(h21(cell + id), h21(cell + id + 51.)) - .5;
+      float clump = .5 + .5 * h21(floor(uv * density / 7.) + id);
+      float tall = (.45 + .55 * h21(cell + id + 113.)) * mix(.8, 1., clump);
+      float eye = min(distance(d, normalize(eyeA)), distance(d, normalize(eyeB)));
+      tall *= smoothstep(.17, .3, eye);
+      if (vH > .001 && (vH > tall || length(f - j * .45) > .5 * (1. - vH / tall) + .06)) discard;
+      diffuseColor.rgb *= mix(.42, 1.12, smoothstep(0., .8, vH)) * (.88 + .24 * h21(cell + id + 7.));`);
+  };
+  return m;
+}
+const ball = new THREE.SphereGeometry(1, 128, 96);
+function furBall(hex, len, density) {
+  const g = new THREE.Group(), mat = furry(hex, len, density), fur = new THREE.InstancedMesh(ball, mat, SHELLS), I = new THREE.Matrix4();
+  for (let i = 0; i < SHELLS; i++) fur.setMatrixAt(i, I);
+  fur.frustumCulled = false; fur.receiveShadow = false;
+  const caster = new THREE.Mesh(ball, new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false }));
+  caster.castShadow = true; g.add(fur, caster); g.fur = mat.uniforms_; return g;
+}
+const HERO = '#D97757', body = furBall(HERO, .085, 62), ears = [-1, 1].map(() => furBall(HERO, .22, 17));
+// eyes: real glossy balls. The glint is the key lamp's own reflection, plus one cream dot to aim it.
+const eyes = [-1, 1].map(() => {
+  const g = new THREE.Group();
+  const e = new THREE.Mesh(ball, new THREE.MeshPhysicalMaterial({ color: '#1d0e0a', roughness: .12, clearcoat: 1, clearcoatRoughness: .04 }));
+  const glint = new THREE.Mesh(ball, new THREE.MeshBasicMaterial({ color: '#F4E6CC', fog: false }));
+  g.add(e, glint); g.e = e; g.glint = glint; return g;
+});
+scene.add(body, ...ears, ...eyes);
+
+// ---- the string: three strands twisted together ------------------------------------------
+const strands = [0, 1, 2].map(() => {
+  const m = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshStandardMaterial({ color: '#2F9186', roughness: .8 }));
+  m.receiveShadow = m.castShadow = true; m.frustumCulled = false; scene.add(m); return m;
+});
+function shapeString(t, hits) {
+  strands.forEach((m, k) => {
+    const pts = [];
+    for (let X = -600; X <= 2520; X += 12) {
+      const a = X / 62 + k * Math.PI * 2 / 3;
+      pts.push(V(X, -(FLOOR + ROPE / 2 + sag(X, t, hits)) + Math.sin(a) * 9, Math.cos(a) * 9));
+    }
+    m.geometry.dispose(); m.geometry = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 520, 11.5, 12);
+  });
+}
+
+// ---- the place: leafy bushes on the ground, three depths, same spots as the 2D film ------------
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(60000, 40000), new THREE.MeshLambertMaterial({ color: '#083F3A' }));
+ground.rotation.x = -Math.PI / 2; ground.position.set(960, -1500, -9000); scene.add(ground);
+const spot = document.createElement('canvas'); spot.width = spot.height = 128;
+{ const g = spot.getContext('2d'), d = g.createRadialGradient(64, 64, 10, 64, 64, 64);
+  d.addColorStop(0, 'rgba(3,28,27,.85)'); d.addColorStop(1, 'rgba(3,28,27,0)'); g.fillStyle = d; g.fillRect(0, 0, 128, 128); }
+const spotMap = new THREE.CanvasTexture(spot), leaf = new THREE.IcosahedronGeometry(1, 1);
+let seed = 0;
+for (const [z, hex, items] of [
+  [7500, '#0D5F58', [[-2300, 950], [-900, 620], [350, 1150], [1900, 760], [3200, 1050], [4500, 700]]],
+  [3600, '#0A4E48', [[-1150, 560], [-150, 330], [980, 420], [2150, 620], [2950, 380]]],
+  [1700, '#083F3A', [[-420, 400], [60, 210], [1720, 260], [2230, 440]]]]) for (const [x, r] of items) {
+  const n = 420, m = new THREE.InstancedMesh(leaf, new THREE.MeshLambertMaterial({ color: hex }), n), o = new THREE.Object3D();
+  for (let i = 0; i < n; i++) {                               // tufts spread evenly over a ball
+    const y = 1 - 2 * (i + .5) / n, q = Math.sqrt(1 - y * y), a = i * 2.39996, s = r * (.1 + .09 * rnd(seed++)), d = r * (.88 + .1 * rnd(seed++));
+    o.position.set(x + Math.cos(a) * q * d, -1500 + r * .7 + y * d * .84, -z + Math.sin(a) * q * d); o.scale.setScalar(s);
+    o.rotation.set(rnd(seed++) * 6, rnd(seed++) * 6, 0); o.updateMatrix(); m.setMatrixAt(i, o.matrix);
+  }
+  m.frustumCulled = false; scene.add(m);
+  const s = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: spotMap, transparent: true, depthWrite: false }));
+  s.rotation.x = -Math.PI / 2; s.position.set(x + r * .25, -1496, -z); s.scale.setScalar(r * 3); scene.add(s);
+}
+
+// The place is layer 0, he and the string are layer 1, the lamps light both.
+for (const o of [body, ...ears, ...eyes, ...strands]) o.traverse(q => q.layers.set(1));
+for (const l of scene.children) if (l.isLight) l.layers.enable(1);
+key.shadow.camera.layers.enable(1); gl.autoClear = false;
+let T = null;
+const hero = t => pose(wrap(t), landings());
+// k of n: render.py averages n pictures. Each one looks through another point of the iris and of the lamp,
+// so soft focus and soft shadows come from real optics. The point depends on k only.
+window.renderAt = function (t, k = 0, n = 1) {
+  t = wrap(t);
+  const hits = landings(), c = pose(t, hits), cam = cameraAt(t, T, hero);
+  const rr = n > 1 ? Math.sqrt((k + .5) / n) : 0, ra = k * 2.39996, ix = rr * Math.cos(ra), iy = rr * Math.sin(ra);
+  shapeString(t, hits);
+  // body and what sits on it, in the same places as in 2D (y points up here)
+  const sx = c.a / R, sy = c.b / R, cs = Math.cos(c.lean), sn = Math.sin(c.lean), mid = V(c.x, -c.cy, 0);
+  const at = (x, y, z) => V(c.x + x * sx * cs - y * sy * sn, -(c.cy + x * sx * sn + y * sy * cs), z * sx);
+  const fw = sx * mix(1, 1 / sx, .8 * c.press), fh = sy * mix(1, 1 / sy, .8 * c.press), F = .955;   // F: room for the fur
+  body.position.copy(mid); body.rotation.z = -c.lean; body.scale.set(c.a * F, c.b * F, c.a * F);
+  ears.forEach((e, i) => { const s = i ? 1 : -1;
+    e.position.copy(at(s * R * .6, -R * .78, 0)); e.rotation.z = -(c.lean + s * .5); e.scale.set(R * .155 * fw, R * .225 * fh, R * .11 * fw); });
+  eyes.forEach((g, i) => { const { ex, fy } = c.eyes[i], z = Math.sqrt(R * R - ex * ex - fy * fy);
+    body.fur[i ? 'eyeB' : 'eyeA'].value.set(ex, -fy, z);
+    g.position.copy(at(ex * .985, fy * .985, z * .985)); g.rotation.set(0, 0, 0);
+    g.quaternion.setFromUnitVectors(V(0, 0, 1), V(ex, -fy, z).normalize()); g.rotateZ(-c.lean);
+    g.e.scale.set(R * .118 * fw, R * .168 * fh, R * .07); g.glint.position.set(-R * .038 * fw, R * .07 * fh, R * .058); g.glint.scale.set(R * .03, R * .034, R * .012); });
+  // lamps follow him; the key has a size, so its shadow has a soft edge
+  key.target.position.copy(mid); key.position.copy(mid).addScaledVector(KEY, 3000).add(V(ix * 170, iy * 120, ix * 170));
+  fill.position.set(.75, .1, .65); rim.target.position.copy(mid); rim.position.copy(mid).addScaledVector(V(.7, -.3, -.62).normalize(), 1100);
+  // the lens: same place as in 2D, shifted across the iris and re-aimed at the near eye's plane
+  lens.fov = 2 * Math.atan(540 / cam.F) * 180 / Math.PI; lens.updateProjectionMatrix();
+  const mv = mid.clone().sub(V(cam.x, -cam.y, 0)), e = lens.projectionMatrix.elements, keep = [e[8], e[9]];
+  const ax = n > 1 ? ((k * .754877) % 1 - .5) / 960 : 0, ay = n > 1 ? ((k * .569840) % 1 - .5) / 540 : 0;
+  gl.clear();
+  for (const [layer, wide] of [[0, .55], [1, .06]]) {            // only the background goes soft
+    const iris = cam.iris * wide;
+    e[8] = keep[0] - ix * iris / cam.focus * e[0] + ax; e[9] = keep[1] - iy * iris / cam.focus * e[5] + ay;
+    lens.projectionMatrixInverse.copy(lens.projectionMatrix).invert();
+    lens.position.set(ix * iris, iy * iris, cam.D); lens.rotation.set(0, 0, 0);
+    if (ORBIT) { lens.position.sub(mv).applyAxisAngle(V(0, 1, 0), ORBIT).add(mv); lens.rotation.y = ORBIT; }
+    lens.position.x += cam.x; lens.position.y -= cam.y;
+    lens.layers.set(layer); scene.background = layer ? null : C(BG);
+    gl.clearDepth(); gl.render(scene, lens);
+  }
+};
+fetch('timing.json').then(r => r.json()).then(j => { T = j; useTiming(j); renderAt(0); window.READY = true; });
+</script>
